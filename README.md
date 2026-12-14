@@ -6,28 +6,7 @@ Most people don't struggle with remembering git commands. They struggle with not
 their work is after running one. Did `git add` save anything? Is my commit on GitHub yet? Which
 branch am I even on? gitviz answers that after every command, right below git's normal output.
 
-```
-$ git add login.html
-
- $ git add login.html
- Working branch: main
- ────────────────────────────────────────────────────────────
-  ●  Your folder   files you are working on
-  │    style.css   new file, git is not tracking it yet
-  ┃
-  ▼  git add  moved login.html here
-  ┃
-  ●  Staged   goes into your next commit
-  │    login.html   new file  ← just now
-  │
-  ○  Commits on your laptop
-  │    nothing saved yet
-  │
-  ○  GitHub
-       this branch is not uploaded yet
- ────────────────────────────────────────────────────────────
- • Staged 1 file: login.html. It will go into your next commit.
-```
+![gitviz running add, commit, push, restore and a merge conflict](docs/demo.gif)
 
 Your work in git lives in four places: your folder, the staging area, the commits on your laptop,
 and the copy on GitHub (or GitLab, Bitbucket, whatever you use). gitviz lists them top to bottom
@@ -110,11 +89,27 @@ The tests make real throwaway repos and check what gitviz prints.
 python3 -m unittest discover tests
 ```
 
-## Not done yet
+The GIF at the top is made by `docs/make_gif.py`. It runs gitviz for real in a throwaway repo and
+needs [agg](https://github.com/asciinema/agg) to turn the recording into a GIF.
 
-- Windows. It relies on a Unix terminal and a bash/zsh function for now.
-- Very long file names get cut off with `…`.
-- Commands that point git at another folder (`git -C other/dir ...`) run as plain git.
+## What's coming
+
+Stuff I'm planning to add, roughly in this order:
+
+- **Compact mode.** Once you know the basics, the full picture after every command gets to be a
+  lot. Compact mode would shrink it to one line, like `✔ add → login.html staged`.
+- **Preview.** `gitviz preview reset --hard HEAD~2` would show what a command is going to change
+  before you run it, without touching anything.
+- **Easier install.** `pipx install gitviz` and a Homebrew formula, so you don't have to clone
+  the repo.
+- **Faster on big repos.** It runs a handful of extra git commands before and after yours. That's
+  fine on normal projects but can add up on huge ones.
+- **Windows.** Right now it needs a Unix terminal and a bash or zsh function.
+- **Other tools.** The same idea works for anything where you can't see what changed. Docker is
+  next (images, containers, volumes), then Python virtualenvs and pip.
+
+Smaller things that are known and on the list: really long file names get cut off with `…`, and
+commands that point git at another folder (`git -C other/dir ...`) just run as plain git.
 
 ## License
 
