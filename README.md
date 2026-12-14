@@ -1,0 +1,121 @@
+# gitviz
+
+A small terminal helper that shows you what a git command actually did.
+
+Most people don't struggle with remembering git commands. They struggle with not knowing where
+their work is after running one. Did `git add` save anything? Is my commit on GitHub yet? Which
+branch am I even on? gitviz answers that after every command, right below git's normal output.
+
+```
+$ git add login.html
+
+ $ git add login.html
+ Working branch: main
+ ────────────────────────────────────────────────────────────
+  ●  Your folder   files you are working on
+  │    style.css   new file, git is not tracking it yet
+  ┃
+  ▼  git add  moved login.html here
+  ┃
+  ●  Staged   goes into your next commit
+  │    login.html   new file  ← just now
+  │
+  ○  Commits on your laptop
+  │    nothing saved yet
+  │
+  ○  GitHub
+       this branch is not uploaded yet
+ ────────────────────────────────────────────────────────────
+ • Staged 1 file: login.html. It will go into your next commit.
+```
+
+Your work in git lives in four places: your folder, the staging area, the commits on your laptop,
+and the copy on GitHub (or GitLab, Bitbucket, whatever you use). gitviz lists them top to bottom
+in that order and draws an arrow for whatever just moved. A filled dot means that spot has
+something in it, an empty one means it doesn't.
+
+It doesn't tell you what to run next. It just shows you where things are.
+
+## Install
+
+You need Python 3.9 or newer and git. There's nothing to pip install.
+
+```bash
+git clone https://github.com/Srivatsa03/gitviz.git
+cd gitviz
+./gitviz status        # try it on this repo
+```
+
+You can keep putting `./gitviz` in front of git commands, or hook it up so plain `git` shows the
+diagram:
+
+```bash
+./gitviz --install     # adds a small git() function to ~/.zshrc or ~/.bashrc
+source ~/.zshrc
+```
+
+To take it out again: `./gitviz --uninstall`.
+
+Want to see it before using it on a real project? `./demo.sh` makes a throwaway repo in a temp
+folder and walks through add, commit, push, a branch and a merge conflict. Press Enter to go
+to the next step. The temp folder gets deleted at the end.
+
+## What it covers
+
+- `add`, `rm`, `mv`, `restore --staged`: which files went in or out of the next commit
+- `commit`, `commit --amend`: the commit it made, and that it's only on your laptop for now
+- `push`, `pull`, `fetch`: what went up, what came down, and whether your files changed
+- `switch`, `checkout`, `branch`, `tag`: which branch you're on now
+- `merge`, `rebase`, `cherry-pick`, `revert`: new commits, rewritten history, conflicts
+- `reset`, `restore`, `clean`, `stash`: what moved back and what got thrown away
+- `status`, `init`, `clone`: where everything is right now
+
+Your aliases work too, so `git co` is treated as `checkout`.
+
+## It asks before you lose work
+
+A few commands delete stuff for good. For those, gitviz tells you what's about to go and waits
+for a yes:
+
+```
+⚠  Careful: reset --hard throws away your uncommitted changes in 1 file (app.py). They cannot be brought back.
+   Run it anyway? [y/N]
+```
+
+That covers `reset --hard` (when you have uncommitted changes), `push --force`, `clean -f`,
+`restore <file>`, `checkout -- <file>`, `branch -D`, and `stash drop` / `stash clear`.
+
+## It stays out of your way
+
+- Commands like `log`, `diff` and `show` run as plain git.
+- If the output is going into a pipe, a script, CI or your shell prompt, it runs as plain git.
+  It only draws when you're typing at a terminal.
+- The diagram goes to stderr, so git's own output doesn't change.
+- Git hooks that call git won't draw anything.
+
+A few environment variables if you need them:
+
+| Variable | What it does |
+|---|---|
+| `GITVIZ_OFF=1` | plain git for that one command |
+| `GITVIZ_NO_CONFIRM=1` | skip the "are you sure" prompt |
+| `NO_COLOR=1` | no colours |
+| `GITVIZ_GIT=/path/to/git` | use a specific git binary |
+
+## Running the tests
+
+The tests make real throwaway repos and check what gitviz prints.
+
+```bash
+python3 -m unittest discover tests
+```
+
+## Not done yet
+
+- Windows. It relies on a Unix terminal and a bash/zsh function for now.
+- Very long file names get cut off with `…`.
+- Commands that point git at another folder (`git -C other/dir ...`) run as plain git.
+
+## License
+
+MIT
