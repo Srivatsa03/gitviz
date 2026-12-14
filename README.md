@@ -39,6 +39,19 @@ Want to see it before using it on a real project? `./demo.sh` makes a throwaway 
 folder and walks through add, commit, push, a branch and a merge conflict. Press Enter to go
 to the next step. The temp folder gets deleted at the end.
 
+## Compact mode
+
+Once you know the basics, the full picture after every command can feel like a lot. Set
+`GITVIZ_COMPACT=1` and you get two lines instead: what just happened, then where everything is.
+
+```
+ ✔ git commit  saved as commit 5634ce4
+   main · folder clean · staged empty · laptop 1 not uploaded · GitHub 1 behind
+```
+
+Lost work and conflicts still show up in red, so you won't miss those. To keep it on, put
+`export GITVIZ_COMPACT=1` in your `~/.zshrc` or `~/.bashrc`.
+
 ## What it covers
 
 - `add`, `rm`, `mv`, `restore --staged`: which files went in or out of the next commit
@@ -77,6 +90,7 @@ A few environment variables if you need them:
 | Variable | What it does |
 |---|---|
 | `GITVIZ_OFF=1` | plain git for that one command |
+| `GITVIZ_COMPACT=1` | the short two-line version |
 | `GITVIZ_NO_CONFIRM=1` | skip the "are you sure" prompt |
 | `NO_COLOR=1` | no colours |
 | `GITVIZ_GIT=/path/to/git` | use a specific git binary |
@@ -96,8 +110,6 @@ needs [agg](https://github.com/asciinema/agg) to turn the recording into a GIF.
 
 Stuff I'm planning to add, roughly in this order:
 
-- **Compact mode.** Once you know the basics, the full picture after every command gets to be a
-  lot. Compact mode would shrink it to one line, like `✔ add → login.html staged`.
 - **Preview.** `gitviz preview reset --hard HEAD~2` would show what a command is going to change
   before you run it, without touching anything.
 - **Easier install.** `pipx install gitviz` and a Homebrew formula, so you don't have to clone
