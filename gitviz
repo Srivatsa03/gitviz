@@ -387,29 +387,34 @@ def file_rows(entries, width):
 
 
 def moves(b, a, steps):
-    """For each gap between stops: (direction, label) or None."""
+    """For each gap between stops: (direction, label, short label) or None."""
     gaps = [None, None, None]
     if b is None or a is None:
         return gaps
     cwd = a["cwd"]
     if "add" in steps:
         staged = [p for p in a["staged"] if p not in b["staged"] or (p in b["unstaged"] and p not in a["unstaged"])]
-        gaps[0] = ("down", "moved %s here" % listing(staged))
+        gaps[0] = ("down", "moved %s here" % listing(staged), "%s → Staged" % listing(staged))
     elif "unstage" in steps:
         back = [p for p in b["staged"] if p not in a["staged"]]
-        gaps[0] = ("up", "moved %s back up" % listing(back))
+        gaps[0] = ("up", "moved %s back up" % listing(back), "%s → back to your folder" % listing(back))
     if "commit" in steps:
-        gaps[1] = ("down", "saved as commit %s" % short(a["head"]))
+        label = "saved as commit %s" % short(a["head"])
+        gaps[1] = ("down", label, label)
     elif "reset" in steps:
-        gaps[1] = ("up", "branch moved back to %s" % short(a["head"]))
+        label = "branch moved back to %s" % short(a["head"])
+        gaps[1] = ("up", label, label)
     if "push" in steps:
         n = b["ahead"] if b["upstream"] == a["upstream"] and b["ahead"] else None
-        gaps[2] = ("down", "uploaded " + (plural(n, "commit") if n else "your branch"))
+        what = plural(n, "commit") if n else "your branch"
+        gaps[2] = ("down", "uploaded " + what, "uploaded %s to %s" % (what, remote_name(a)))
     elif "pull" in steps:
         n = count("%s..%s" % (b["head"], a["head"]), cwd) if b["head"] and a["head"] else 0
-        gaps[2] = ("up", "brought in %s" % plural(n, "commit") if n else "brought in new commits")
+        label = "brought in %s" % plural(n, "commit") if n else "brought in new commits"
+        gaps[2] = ("up", label, label + " from " + remote_name(a))
     elif "fetch" in steps:
-        gaps[2] = ("up", "downloaded %s (your files are not changed yet)" % plural(a["behind"], "commit"))
+        gaps[2] = ("up", "downloaded %s (your files are not changed yet)" % plural(a["behind"], "commit"),
+                   "downloaded %s, your files are not changed yet" % plural(a["behind"], "commit"))
     return gaps
 
 
@@ -481,6 +486,8 @@ def remote_name(a):
 
 
 def render(sub, args, b, a, rc):
+    if os.environ.get("GITVIZ_COMPACT"):
+        return render_compact(sub, args, b, a, rc)
     tw = shutil.get_terminal_size((100, 24)).columns
     width = max(50, min(tw, 100))
     lines, steps = explain(sub, args, b, a, rc)
@@ -523,6 +530,57 @@ def render(sub, args, b, a, rc):
     for line in lines:
         p.append(wrap(" • " + line, width, "   "))
     p.append("")
+    sys.stderr.write("\n".join(p) + "\n")
+
+
+def render_compact(sub, args, b, a, rc):
+    """Two lines: what moved, then where everything is."""
+    mark = green("✔") if rc == 0 else red("✗")
+    p = []
+    if a is None:
+        lines, _ = explain(sub, args, b, a, rc)
+        p.append(" %s git %s  %s" % (mark, sub, lines[0] if lines else ""))
+        sys.stderr.write("\n".join(p) + "\n")
+        return
+    _, steps = explain(sub, args, b, a, rc)
+    gone = []
+    if b and b["head"] == a["head"] and b["branch"] == a["branch"] and a["stash"] <= b["stash"]:
+        gone = [f for f in b["unstaged"] if f not in a["unstaged"] and f not in a["staged"]
+                and f not in a["untracked"]]
+    if a["conflicts"]:
+        news = red("stopped on a conflict in " + listing(a["conflicts"]))
+    elif gone:
+        news = red("edits thrown away in " + listing(gone))
+    else:
+        moved = [g[2] for g in moves(b, a, steps) if g]
+        if b is not None and b["branch"] != a["branch"]:
+            moved.insert(0, "now on " + (a["branch"] or "detached HEAD at " + short(a["head"])))
+        news = green(", ".join(moved))
+    p.append(" %s %s  %s" % (mark, bold("git " + sub), news))
+
+    changed = len(a["unstaged"]) + len(a["untracked"])
+    folder = (red(plural(len(a["conflicts"]), "conflict")) if a["conflicts"]
+              else ("%d changed" % changed if changed else "clean"))
+    staged = plural(len(a["staged"]), "file") if a["staged"] else "empty"
+    if not a["log"]:
+        laptop = "no commits yet"
+    elif a["ahead"]:
+        laptop = yellow("%d not uploaded" % a["ahead"])
+    else:
+        laptop = "at " + short(a["log"][0][0])
+    if not a["upstream"]:
+        remote = "not uploaded" if a["remotes"] else "no remote"
+    elif a["behind"]:
+        remote = yellow("%d new for you" % a["behind"])
+    elif a["ahead"]:
+        remote = "%d behind" % a["ahead"]
+    else:
+        remote = "same"
+    branch = cyan(a["branch"]) if a["branch"] else yellow("detached at " + short(a["head"]))
+    sep = dim(" · ")
+    p.append("   " + sep.join([branch, "folder " + folder, "staged " + staged,
+                                "laptop " + laptop, remote_name(a) + " " + remote]))
+
     sys.stderr.write("\n".join(p) + "\n")
 
 
@@ -627,6 +685,7 @@ def main():
     if args in (["--help"], ["-h"]) and not os.environ.get("GITVIZ_ACTIVE"):
         print(__doc__.strip())
         print("\nOff for one command: GITVIZ_OFF=1 git ...   Skip the safety prompt: GITVIZ_NO_CONFIRM=1")
+        print("Short two-line version: GITVIZ_COMPACT=1")
         return
 
     interactive = (sys.stdout.isatty() and sys.stderr.isatty()) or os.environ.get("GITVIZ_FORCE")
