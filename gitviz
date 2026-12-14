@@ -127,7 +127,8 @@ def snapshot(cwd=None):
             s["ahead"], s["behind"] = (int(n) for n in ab.split())
     s["remotes"] = (out(["remote"], cwd) or "").split()
     up_remote = s["upstream"].split("/")[0] if s["upstream"] else (s["remotes"][0] if s["remotes"] else None)
-    s["remote_url"] = out(["remote", "get-url", up_remote], cwd) if up_remote else None
+    # the URL as the user wrote it, before any insteadOf rewriting
+    s["remote_url"] = out(["config", "--get", "remote.%s.url" % up_remote], cwd) if up_remote else None
     log = out(["log", "-3", "--abbrev=7", "--format=%h%x1f%s"], cwd) if s["head"] else None
     s["log"] = [tuple(l.split("\x1f", 1)) for l in (log or "").splitlines() if "\x1f" in l]
     s["stash"] = len((out(["stash", "list"], cwd) or "").splitlines())
