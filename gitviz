@@ -1,0 +1,658 @@
+#!/usr/bin/env python3
+"""gitviz - run a git command, then see what it just did.
+
+Use it in front of git:   gitviz commit -m "fix login"
+Or put it under git:      gitviz --install   (then plain `git ...` shows the picture)
+
+No dependencies. Python 3.9+.
+"""
+
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+
+REAL_GIT = os.environ.get("GITVIZ_GIT", "git")
+SELF = os.path.realpath(__file__)
+RC_MARK = "# >>> gitviz >>>"
+RC_END = "# <<< gitviz <<<"
+
+# Commands that change (or show) the state we draw. Everything else runs untouched.
+VISUAL = {
+    "add", "branch", "checkout", "cherry-pick", "clean", "clone", "commit", "fetch",
+    "init", "merge", "mv", "pull", "push", "rebase", "reset", "restore", "revert",
+    "rm", "stash", "status", "switch", "tag",
+}
+
+# ---------------------------------------------------------------- colour
+
+USE_COLOR = "NO_COLOR" not in os.environ
+ANSI = re.compile(r"\033\[[0-9;]*m")
+
+
+def _c(code, s):
+    return "\033[%sm%s\033[0m" % (code, s) if USE_COLOR else s
+
+
+def green(s): return _c("1;32", s)
+def yellow(s): return _c("33", s)
+def red(s): return _c("1;31", s)
+def cyan(s): return _c("36", s)
+def dim(s): return _c("2", s)
+def bold(s): return _c("1", s)
+
+
+def vlen(s): return len(ANSI.sub("", s))
+def pad(s, w): return s + " " * max(0, w - vlen(s))
+def cut(s, w): return s if len(s) <= w else s[: max(0, w - 1)] + "…"
+def short(sha): return sha[:7] if sha else "-"
+def plural(n, word): return "%d %s%s" % (n, word, "" if n == 1 else "s")
+
+
+def listing(paths, limit=3):
+    paths = sorted(paths)
+    shown = ", ".join(paths[:limit])
+    return shown + (" and %d more" % (len(paths) - limit) if len(paths) > limit else "")
+
+
+# ---------------------------------------------------------------- git helpers
+
+def run(args, cwd=None):
+    try:
+        r = subprocess.run([REAL_GIT] + list(args), cwd=cwd, capture_output=True, text=True)
+    except (FileNotFoundError, NotADirectoryError):
+        return 127, ""
+    return r.returncode, r.stdout.rstrip("\n")
+
+
+def out(args, cwd=None):
+    rc, o = run(args, cwd)
+    return o if rc == 0 else None
+
+
+def is_ancestor(a, b, cwd):
+    return run(["merge-base", "--is-ancestor", a, b], cwd)[0] == 0
+
+
+def count(rng, cwd):
+    o = out(["rev-list", "--count", rng], cwd)
+    return int(o) if o and o.isdigit() else 0
+
+
+def snapshot(cwd=None):
+    """Everything we draw, read from the repo in one go. None when not in a repo."""
+    if cwd and not os.path.isdir(cwd):
+        return None
+    if out(["rev-parse", "--is-inside-work-tree"], cwd) != "true":
+        return None
+    s = {"cwd": cwd}
+    s["branch"] = out(["symbolic-ref", "--short", "-q", "HEAD"], cwd)
+    s["head"] = out(["rev-parse", "-q", "--verify", "HEAD"], cwd)
+    s["subject"] = out(["log", "-1", "--format=%s"], cwd) if s["head"] else None
+    s["parents"] = len((out(["log", "-1", "--format=%P"], cwd) or "").split()) if s["head"] else 0
+
+    staged, unstaged, untracked, conflicts = {}, {}, set(), set()
+    raw = out(["status", "--porcelain=v1", "-z", "--untracked-files=all"], cwd) or ""
+    parts, i = raw.split("\0"), 0
+    while i < len(parts):
+        entry = parts[i]
+        i += 1
+        if len(entry) < 4:
+            continue
+        x, y, path = entry[0], entry[1], entry[3:]
+        if x in "RC":
+            i += 1  # -z puts the original name of a rename in the next field
+        if x == "?":
+            untracked.add(path)
+        elif x == "!":
+            continue
+        elif "U" in (x, y) or (x + y) in ("AA", "DD"):
+            conflicts.add(path)
+        else:
+            if x != " ":
+                staged[path] = x
+            if y != " ":
+                unstaged[path] = y
+    s.update(staged=staged, unstaged=unstaged, untracked=untracked, conflicts=conflicts)
+
+    s["upstream"] = None
+    if s["branch"]:
+        s["upstream"] = out(["rev-parse", "--abbrev-ref", "--symbolic-full-name", "@{u}"], cwd)
+    s["ahead"] = s["behind"] = 0
+    if s["upstream"] and s["head"]:
+        ab = out(["rev-list", "--left-right", "--count", "HEAD...@{u}"], cwd)
+        if ab:
+            s["ahead"], s["behind"] = (int(n) for n in ab.split())
+    s["remotes"] = (out(["remote"], cwd) or "").split()
+    up_remote = s["upstream"].split("/")[0] if s["upstream"] else (s["remotes"][0] if s["remotes"] else None)
+    s["remote_url"] = out(["remote", "get-url", up_remote], cwd) if up_remote else None
+    log = out(["log", "-3", "--abbrev=7", "--format=%h%x1f%s"], cwd) if s["head"] else None
+    s["log"] = [tuple(l.split("\x1f", 1)) for l in (log or "").splitlines() if "\x1f" in l]
+    s["stash"] = len((out(["stash", "list"], cwd) or "").splitlines())
+
+    refs = out(["for-each-ref", "--format=%(refname)%00%(objectname)", "refs/heads", "refs/tags"], cwd) or ""
+    s["refs"] = dict(line.split("\0", 1) for line in refs.splitlines() if "\0" in line)
+
+    def exists(name):
+        p = out(["rev-parse", "--git-path", name], cwd)
+        if not p:
+            return False
+        return os.path.exists(p if os.path.isabs(p) else os.path.join(cwd or ".", p))
+
+    s["merging"] = exists("MERGE_HEAD")
+    s["rebasing"] = exists("rebase-merge") or exists("rebase-apply")
+    return s
+
+
+# ---------------------------------------------------------------- safety check
+
+def risky(sub, args, s):
+    """A plain-English warning for commands that can lose work, else None."""
+    if not s:
+        return None
+    flags = [a for a in args[1:] if a.startswith("-")]
+    rest = [a for a in args[1:] if not a.startswith("-")]
+    dirty = set(s["staged"]) | set(s["unstaged"])
+    short_flags = "".join(f[1:] for f in flags if not f.startswith("--"))
+
+    if sub == "reset" and "--hard" in flags and dirty:
+        return ("reset --hard throws away your uncommitted changes in %s (%s). "
+                "They cannot be brought back." % (plural(len(dirty), "file"), listing(dirty)))
+    if sub == "push" and ("--force" in flags or "f" in short_flags or any(r.startswith("+") for r in rest)):
+        return ("push --force replaces the remote branch with yours. Commits other people pushed "
+                "there can disappear.")
+    if sub == "clean" and ("f" in short_flags or "--force" in flags) and "n" not in short_flags:
+        if s["untracked"]:
+            return ("clean permanently deletes untracked files, up to %s (%s). They are not in the "
+                    "trash afterwards." % (plural(len(s["untracked"]), "file"), listing(s["untracked"])))
+    if sub == "restore" and "--staged" not in flags and "-S" not in flags and rest and s["unstaged"]:
+        return ("restore throws away your unsaved edits in the files you named. "
+                "Edited right now: %s." % listing(s["unstaged"]))
+    if sub == "checkout" and ("--" in flags or rest == ["."]) and s["unstaged"]:
+        return ("checkout -- <file> throws away your unsaved edits in those files. "
+                "Edited right now: %s." % listing(s["unstaged"]))
+    if sub == "branch" and ("D" in short_flags or ("--delete" in flags and "--force" in flags)):
+        return "branch -D deletes the branch even if its commits are not merged anywhere else."
+    if sub == "stash" and rest[:1] in (["drop"], ["clear"]):
+        return "stash %s deletes saved work from the stash for good." % rest[0]
+    return None
+
+
+def confirm(msg):
+    if os.environ.get("GITVIZ_NO_CONFIRM"):
+        return True
+    sys.stderr.write("\n" + yellow(bold("⚠  Careful: ")) + msg + "\n")
+    try:
+        with open("/dev/tty") as tty:
+            sys.stderr.write("   Run it anyway? [y/N] ")
+            sys.stderr.flush()
+            return tty.readline().strip().lower() in ("y", "yes")
+    except (OSError, KeyboardInterrupt):
+        sys.stderr.write("\n")
+        return False
+
+
+# ---------------------------------------------------------------- what happened
+
+def explain(sub, args, b, a, rc):
+    """Compare the two snapshots. Returns (sentences, active steps for the arrows)."""
+    lines, steps = [], set()
+    if a is None:
+        if rc == 0 and sub == "clone":
+            return ["Cloned the project into a new folder."], steps
+        return ([red("Not inside a git repository.") + " This folder is not tracked by git."]
+                if rc == 0 or b is None else []), steps
+    if b is None:
+        if sub == "clone":
+            lines.append("Downloaded a full copy of the project, with its whole history, into %s." % bold(a["cwd"]))
+            if a["upstream"]:
+                lines.append("Your branch %s is linked to %s."
+                             % (bold(a["branch"]), a["upstream"]))
+        else:
+            lines.append("Started a new git repository%s. Git now watches this folder; nothing is saved yet."
+                         % (" on branch " + bold(a["branch"]) if a["branch"] else ""))
+        return lines, steps
+
+    cwd = a["cwd"]
+    bh, ah = b["head"], a["head"]
+    switched = b["branch"] != a["branch"]
+    name = a["branch"] or "HEAD"
+
+    # --- branch switch
+    if switched:
+        if a["branch"] is None:
+            lines.append(yellow("Detached HEAD") + " at %s: you are looking at a commit, not standing on a branch. "
+                         "New commits made here will not belong to any branch." % short(ah))
+        else:
+            lines.append("Switched from %s to %s. The files in your folder now match that branch."
+                         % (b["branch"] or "a detached HEAD", bold(a["branch"])))
+
+    # --- commits
+    if bh != ah and ah and not switched:
+        if bh is None:
+            lines.append("Made your first commit %s \"%s\". Your work now has a saved point to come back to."
+                         % (cyan(short(ah)), a["subject"]))
+            steps.add("commit")
+        elif is_ancestor(bh, ah, cwd):
+            n = count("%s..%s" % (bh, ah), cwd)
+            if sub == "commit":
+                lines.append("Saved commit %s \"%s\" on %s. It lives on your computer only, until you push."
+                             % (cyan(short(ah)), a["subject"], bold(name)))
+                steps.add("commit")
+            elif a["parents"] > 1:
+                lines.append("Merged: commit %s joins two lines of history into %s (%s brought in)."
+                             % (cyan(short(ah)), bold(name), plural(n - 1, "commit")))
+                steps.add("pull" if sub == "pull" else "commit")
+            elif sub in ("pull", "merge"):
+                lines.append("Brought in %s. %s moved forward to %s \"%s\"."
+                             % (plural(n, "commit"), bold(name), cyan(short(ah)), a["subject"]))
+                steps.add("pull" if sub == "pull" else "commit")
+            else:
+                lines.append("Added %s on %s. Latest: %s \"%s\"."
+                             % (plural(n, "commit"), bold(name), cyan(short(ah)), a["subject"]))
+                steps.add("commit")
+        elif is_ancestor(ah, bh, cwd):
+            n = count("%s..%s" % (ah, bh), cwd)
+            lines.append("%s moved back %s to %s. Those commits are no longer on this branch."
+                         % (bold(name), plural(n, "commit"), cyan(short(ah))))
+            steps.add("reset")
+        elif sub == "commit" and "--amend" in args:
+            lines.append("Replaced the last commit: %s is now %s \"%s\"."
+                         % (short(bh), cyan(short(ah)), a["subject"]))
+            steps.add("commit")
+        else:
+            why = "Your commits were replayed on top of the new base, so they got new IDs." if sub == "rebase" else ""
+            lines.append(("History was rewritten: %s now points to %s instead of %s. " % (bold(name), cyan(short(ah)), short(bh))) + why)
+
+    # --- files moving between areas
+    if not switched:
+        same_head = bh == ah
+        newly_staged = [p for p in a["staged"]
+                        if p not in b["staged"] or (p in b["unstaged"] and p not in a["unstaged"])]
+        if newly_staged:
+            lines.append("Staged %s: %s. %s will go into your next commit."
+                         % (plural(len(newly_staged), "file"), listing(newly_staged),
+                            "It" if len(newly_staged) == 1 else "They"))
+            steps.add("add")
+        if same_head:
+            back = [p for p in b["staged"] if p not in a["staged"] and (p in a["unstaged"] or p in a["untracked"])]
+            if back:
+                lines.append("Un-staged %s. The edits are still in your files, just not in the next commit."
+                             % listing(back))
+                steps.add("unstage")
+            if sub != "stash":
+                gone = [p for p in b["unstaged"]
+                        if p not in a["unstaged"] and p not in a["staged"] and p not in a["untracked"]]
+                if gone:
+                    lines.append(red("Discarded") + " your unsaved edits in %s. Those edits are gone." % listing(gone))
+                    steps.add("discard")
+                deleted = [p for p in b["untracked"]
+                           if p not in a["untracked"] and p not in a["staged"] and p not in a["unstaged"]]
+                if deleted:
+                    lines.append(red("Deleted") + " untracked %s: %s." % (plural(len(deleted), "file"), listing(deleted)))
+        elif sub == "commit" and b["staged"] and not a["staged"]:
+            lines.append("The staging area is empty again, ready for the next change.")
+
+    # --- stash
+    if a["stash"] > b["stash"]:
+        lines.append("Put your uncommitted changes aside in the stash (%s there now)." % plural(a["stash"], "entry").replace("entrys", "entries"))
+    elif a["stash"] < b["stash"]:
+        if "drop" in args or "clear" in args:
+            lines.append("Deleted saved work from the stash.")
+        else:
+            lines.append("Took your changes back out of the stash and into your files.")
+
+    # --- talking to the remote
+    if a["upstream"] and not switched:
+        if b["upstream"] != a["upstream"]:
+            if sub == "push":
+                lines.append("Uploaded %s to %s. Anyone with access can now see it."
+                             % (bold(name), a["upstream"].split("/")[0]))
+                steps.add("push")
+            lines.append("%s is now linked to %s."
+                         % (bold(name), a["upstream"]))
+        elif sub == "push" and b["ahead"] > 0 and a["ahead"] == 0:
+            lines.append("Uploaded %s to %s. Anyone with access can now see them."
+                         % (plural(b["ahead"], "commit"), a["upstream"]))
+            steps.add("push")
+        if a["behind"] > b["behind"] and sub == "fetch":
+            lines.append("%s has %s you don't have yet. Fetch only downloaded %s; your files did not change."
+                         % (a["upstream"], plural(a["behind"], "new commit"), "it" if a["behind"] == 1 else "them"))
+            steps.add("fetch")
+
+    # --- branches and tags
+    for ref in sorted(set(a["refs"]) - set(b["refs"])):
+        label = ref.split("/", 2)[2]
+        if bh is None and label == a["branch"]:
+            continue  # the first commit creates the branch; not news
+        if ref.startswith("refs/heads/"):
+            lines.append("Created branch %s at %s. A branch is just a label on a commit; nothing was copied."
+                         % (bold(label), cyan(short(a["refs"][ref]))))
+        else:
+            lines.append("Tagged commit %s as %s." % (cyan(short(a["refs"][ref])), bold(label)))
+    for ref in sorted(set(b["refs"]) - set(a["refs"])):
+        kind = "branch" if ref.startswith("refs/heads/") else "tag"
+        lines.append("Deleted %s %s." % (kind, bold(ref.split("/", 2)[2])))
+
+    # --- trouble
+    if a["conflicts"]:
+        lines.append(red("Conflict") + " in %s. Git could not combine these by itself. The file now shows "
+                     "both versions, marked with <<<<<<< and >>>>>>>." % listing(a["conflicts"]))
+    if a["merging"] and not b["merging"]:
+        lines.append(yellow("A merge is in progress.") + " It stays open until the conflict is resolved.")
+    if a["rebasing"] and not b["rebasing"]:
+        lines.append(yellow("A rebase is in progress.") + " It stays open until it is finished or stopped.")
+
+    if not lines:
+        if rc != 0:
+            lines.append("Git stopped with an error, so nothing changed. Read git's message above.")
+        elif sub == "status":
+            lines.append("Nothing changed. This is where everything is right now.")
+        else:
+            lines.append("Your files, staging area and commits are the same as before.")
+    return lines, steps
+
+
+# ---------------------------------------------------------------- drawing
+#
+# One vertical rail, top to bottom, in the order work travels:
+#   your folder -> staged -> commits on your laptop -> GitHub
+# The move that just happened is drawn as a thick labelled arrow between two stops.
+
+WORD = {"M": "edited", "A": "new file", "D": "deleted", "R": "renamed", "C": "copied", "T": "type changed"}
+NEW_TAG = "  ← just now"
+
+
+def file_rows(entries, width):
+    """entries: (name, description, style, is_new). Names lined up in one column."""
+    if not entries:
+        return []
+    named = [e[0] for e in entries if e[0]]
+    col = min(max(len(n) for n in named), 34) + 3 if named else 0
+    rows = []
+    for name, desc, style, is_new in entries:
+        text = pad(cut(name, col - 3), col) + desc if name else desc
+        text = cut(text, width)
+        if style == "bad":
+            text = red(text)
+        elif is_new:
+            text = green(text) + green(NEW_TAG)
+        elif style == "dim":
+            text = dim(text)
+        rows.append(text)
+    return rows
+
+
+def moves(b, a, steps):
+    """For each gap between stops: (direction, label) or None."""
+    gaps = [None, None, None]
+    if b is None or a is None:
+        return gaps
+    cwd = a["cwd"]
+    if "add" in steps:
+        staged = [p for p in a["staged"] if p not in b["staged"] or (p in b["unstaged"] and p not in a["unstaged"])]
+        gaps[0] = ("down", "moved %s here" % listing(staged))
+    elif "unstage" in steps:
+        back = [p for p in b["staged"] if p not in a["staged"]]
+        gaps[0] = ("up", "moved %s back up" % listing(back))
+    if "commit" in steps:
+        gaps[1] = ("down", "saved as commit %s" % short(a["head"]))
+    elif "reset" in steps:
+        gaps[1] = ("up", "branch moved back to %s" % short(a["head"]))
+    if "push" in steps:
+        n = b["ahead"] if b["upstream"] == a["upstream"] and b["ahead"] else None
+        gaps[2] = ("down", "uploaded " + (plural(n, "commit") if n else "your branch"))
+    elif "pull" in steps:
+        n = count("%s..%s" % (b["head"], a["head"]), cwd) if b["head"] and a["head"] else 0
+        gaps[2] = ("up", "brought in %s" % plural(n, "commit") if n else "brought in new commits")
+    elif "fetch" in steps:
+        gaps[2] = ("up", "downloaded %s (your files are not changed yet)" % plural(a["behind"], "commit"))
+    return gaps
+
+
+def stops(b, a, width):
+    """The four stops: (title, hint, rows, has_anything)."""
+    folder = []
+    for p in sorted(a["conflicts"]):
+        folder.append((p, "CONFLICT: both branches changed this file", "bad", False))
+    for p, code in sorted(a["unstaged"].items()):
+        folder.append((p, WORD.get(code, code) + ", not staged",
+                       None, b is None or b["unstaged"].get(p) != code))
+    for p in sorted(a["untracked"]):
+        folder.append((p, "new file, git is not tracking it yet", None, b is None or p not in b["untracked"]))
+    if b and b["head"] == a["head"] and b["branch"] == a["branch"]:
+        for p in sorted(b["unstaged"]):
+            if p not in a["unstaged"] and p not in a["staged"] and p not in a["untracked"] and a["stash"] <= b["stash"]:
+                folder.append((p, "✗ edits thrown away", "bad", False))
+    if a["stash"] and (b is None or a["stash"] != b["stash"]):
+        folder.append(("(stash)", "%s put aside" % plural(a["stash"], "change set"), None, True))
+
+    staged = [(p, WORD.get(code, code), None, b is None or b["staged"].get(p) != code)
+              for p, code in sorted(a["staged"].items())]
+
+    commits = []
+    old = set(c[0] for c in (b["log"] if b else []))
+    for sha, subj in a["log"]:
+        commits.append((sha, subj, None, b is not None and sha not in old))
+    if a["ahead"]:
+        commits.append(("", "↑ %s not uploaded yet" % plural(a["ahead"], "commit"), "dim", False))
+
+    remote = []
+    if a["upstream"]:
+        if a["behind"]:
+            remote.append(("", "has %s you don't have yet" % plural(a["behind"], "commit"), None, True))
+        elif a["ahead"]:
+            remote.append(("", "%s behind your laptop" % plural(a["ahead"], "commit"), "dim", False))
+        else:
+            synced = b is not None and (b["ahead"] or b["upstream"] != a["upstream"])
+            remote.append(("", "✔ same as your laptop", None, synced))
+
+    empty = {
+        0: "no unsaved changes",
+        1: "empty",
+        2: "nothing saved yet",
+        3: ("this branch is not uploaded yet" if a["remotes"] else "not connected (no remote set up)")
+                 if not a["upstream"] else "",
+    }
+    out_stops = [
+        ("Your folder", "files you are working on", folder),
+        ("Staged", "goes into your next commit", staged),
+        ("Commits on your laptop", "", commits),
+        (remote_name(a), a["upstream"] or (a["remotes"][0] if a["remotes"] else ""), remote),
+    ]
+    result = []
+    for i, (title, hint, rows) in enumerate(out_stops):
+        lines = file_rows(rows, width)
+        if not lines and empty[i]:
+            lines = [dim(empty[i])]
+        result.append((title, hint, lines, bool(rows)))
+    return result
+
+
+def remote_name(a):
+    url = (a or {}).get("remote_url") or ""
+    for key, label in (("github", "GitHub"), ("gitlab", "GitLab"), ("bitbucket", "Bitbucket"), ("azure", "Azure DevOps")):
+        if key in url.lower():
+            return label
+    return "Online copy"
+
+
+def render(sub, args, b, a, rc):
+    tw = shutil.get_terminal_size((100, 24)).columns
+    width = max(50, min(tw, 100))
+    lines, steps = explain(sub, args, b, a, rc)
+    cmd = "git " + " ".join(shlex.quote(x) for x in args)
+    p = [""]
+
+    p.append(" " + dim("$ ") + bold(cmd))
+    if a is not None:
+        now = a["branch"]
+        label = cyan(bold(now)) if now else yellow(bold("no branch (detached HEAD at %s)" % short(a["head"])))
+        if b is not None and b["branch"] != a["branch"]:
+            label = dim((b["branch"] or "detached HEAD") + " → ") + label
+        link = dim("   linked to " + a["upstream"]) if a["upstream"] else ""
+        p.append(" Working branch: " + label + link)
+    p.append(" " + dim("─" * (width - 2)))
+
+    if a is not None:
+        gaps = moves(b, a, steps)
+        st = stops(b, a, width - 9)
+        for i, (title, hint, rows, full) in enumerate(st):
+            arrived = (i > 0 and gaps[i - 1] and gaps[i - 1][0] == "down") or \
+                      (i < 3 and gaps[i] and gaps[i][0] == "up")
+            dot = "●" if full else "○"
+            dot = green(dot) if arrived else (dot if dot == "●" else dim(dot))
+            p.append("  " + dot + "  " + bold(title) + ("   " + dim(hint) if hint else ""))
+            rail = " " if i == 3 else dim("│")
+            for r in rows:
+                p.append("  " + rail + "    " + r)
+            if i < 3:
+                g = gaps[i]
+                if g:
+                    arrow = "▼" if g[0] == "down" else "▲"
+                    p.append("  " + green("┃"))
+                    p.append("  " + green(arrow + "  git " + sub) + "  " + g[1])
+                    p.append("  " + green("┃"))
+                else:
+                    p.append("  " + dim("│"))
+        p.append(" " + dim("─" * (width - 2)))
+
+    for line in lines:
+        p.append(wrap(" • " + line, width, "   "))
+    p.append("")
+    sys.stderr.write("\n".join(p) + "\n")
+
+
+def wrap(text, width, indent):
+    """Word-wrap a line that may contain colour codes."""
+    words, line, out_lines = text.split(" "), "", []
+    for word in words:
+        if line.strip() and vlen(line) + 1 + vlen(word) > width:
+            out_lines.append(line)
+            line = indent + word
+        else:
+            line = (line + " " + word) if line else word
+    out_lines.append(line)
+    return "\n".join(out_lines)
+
+
+# ---------------------------------------------------------------- install
+
+def rc_file():
+    shell = os.path.basename(os.environ.get("SHELL", "zsh"))
+    return os.path.expanduser("~/.bashrc" if shell == "bash" else "~/.zshrc")
+
+
+def install():
+    path = rc_file()
+    text = open(path).read() if os.path.exists(path) else ""
+    if RC_MARK in text:
+        print("gitviz is already installed in %s" % path)
+        return
+    block = ('\n%s\n# Show a picture after git commands. Remove this block, or run gitviz --uninstall.\n'
+             'git() { "%s" "$@"; }\n%s\n' % (RC_MARK, SELF, RC_END))
+    with open(path, "a") as f:
+        f.write(block)
+    print("Installed into %s. Open a new terminal (or run: source %s), then use git as usual." % (path, path))
+    print("Turn it off for one command:  GITVIZ_OFF=1 git ...    Remove it:  gitviz --uninstall")
+
+
+def uninstall():
+    path = rc_file()
+    if not os.path.exists(path):
+        print("Nothing to remove.")
+        return
+    text = open(path).read()
+    new = re.sub(r"\n?%s.*?%s\n?" % (re.escape(RC_MARK), re.escape(RC_END)), "\n", text, flags=re.S)
+    if new == text:
+        print("gitviz was not installed in %s" % path)
+        return
+    open(path, "w").write(new)
+    print("Removed from %s. Open a new terminal (or run: unset -f git)." % path)
+
+
+# ---------------------------------------------------------------- main
+
+def subcommand(args):
+    """The git subcommand, with aliases resolved. None if global options make it unclear."""
+    if not args or args[0].startswith("-"):
+        return None
+    sub = args[0]
+    if sub not in VISUAL:
+        alias = out(["config", "--get", "alias." + sub])
+        if alias and not alias.startswith("!"):
+            sub = alias.split()[0]
+    return sub
+
+
+def target_dir(sub, args):
+    """Where the repo will be after clone/init."""
+    takes_value = {"-b", "--branch", "-o", "--origin", "--depth", "-c", "--config", "-j", "--jobs",
+                   "--reference", "--separate-git-dir", "-u", "--upload-pack", "--template", "--filter",
+                   "--initial-branch", "--shallow-since"}
+    pos, skip = [], False
+    for x in args[1:]:
+        if skip:
+            skip = False
+        elif x in takes_value:
+            skip = True
+        elif not x.startswith("-"):
+            pos.append(x)
+    if sub == "init":
+        return pos[0] if pos else None
+    if not pos:
+        return None
+    if len(pos) > 1:
+        return pos[1]
+    base = pos[0].rstrip("/").split("/")[-1].split(":")[-1]
+    return base[:-4] if base.endswith(".git") else base
+
+
+def passthrough(args):
+    try:
+        os.execvp(REAL_GIT, [REAL_GIT] + args)
+    except FileNotFoundError:
+        sys.exit("gitviz: git is not installed or not on PATH")
+
+
+def main():
+    args = sys.argv[1:]
+    if args == ["--install"]:
+        return install()
+    if args == ["--uninstall"]:
+        return uninstall()
+    if args in (["--help"], ["-h"]) and not os.environ.get("GITVIZ_ACTIVE"):
+        print(__doc__.strip())
+        print("\nOff for one command: GITVIZ_OFF=1 git ...   Skip the safety prompt: GITVIZ_NO_CONFIRM=1")
+        return
+
+    interactive = (sys.stdout.isatty() and sys.stderr.isatty()) or os.environ.get("GITVIZ_FORCE")
+    sub = subcommand(args)
+    if (not interactive or sub not in VISUAL or os.environ.get("GITVIZ_OFF")
+            or os.environ.get("GITVIZ_ACTIVE")):
+        passthrough(args)  # scripts, pipes, prompts and every other command: untouched
+
+    os.environ["GITVIZ_ACTIVE"] = "1"  # hooks that call git must not draw pictures
+    where = target_dir(sub, args) if sub in ("clone", "init") else None
+    before = None if sub == "clone" else snapshot(where)
+    warning = risky(sub, args, before)
+    if warning and not confirm(warning):
+        sys.stderr.write("Cancelled. Nothing was run.\n")
+        sys.exit(1)
+
+    try:
+        rc = subprocess.call([REAL_GIT] + args)
+    except KeyboardInterrupt:
+        rc = 130
+
+    after = snapshot(where)
+    if sub == "clone" and after:
+        after["cwd"] = where
+    render(sub, args, before, after, rc)
+    sys.exit(rc)
+
+
+if __name__ == "__main__":
+    main()
