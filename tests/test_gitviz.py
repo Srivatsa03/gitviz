@@ -44,8 +44,10 @@ class GitvizTest(unittest.TestCase):
         with open(os.path.join(self.repo, name)) as f:
             return f.read()
 
-    def gitviz(self, *args, force=True, confirm=False):
+    def gitviz(self, *args, force=True, confirm=False, compact=False):
         env = dict(ENV)
+        if compact:
+            env["GITVIZ_COMPACT"] = "1"
         if force:
             env["GITVIZ_FORCE"] = "1"
         if confirm:
@@ -122,6 +124,39 @@ class GitvizTest(unittest.TestCase):
         self.assertEqual(self.read("a.txt"), "a")
 
     # --- staying out of the way
+
+    # --- compact mode
+
+    def test_compact_is_two_lines(self):
+        self.write("login.html", "hi")
+        out = self.gitviz("add", "login.html", compact=True)
+        lines = [l for l in out.splitlines() if l.strip()]
+        self.assertEqual(len(lines), 2, out)
+        self.assertIn("✔ git add  login.html → Staged", lines[0])
+        self.assertIn("main · folder clean · staged 1 file · laptop no commits yet", lines[1])
+
+    def test_compact_after_commit_and_push(self):
+        self.commit("a.txt", "a", "first")
+        out = self.gitviz("push", "-q", "-u", "origin", "main", compact=True)
+        self.assertIn("uploaded your branch to Online copy", out)
+        self.assertIn("Online copy same", out)
+        self.write("a.txt", "b")
+        self.git(["commit", "-qam", "second"])
+        out = self.gitviz("status", compact=True)
+        self.assertIn("laptop 1 not uploaded · Online copy 1 behind", out)
+
+    def test_compact_still_shows_lost_work_and_conflicts(self):
+        self.commit("a.txt", "a", "first")
+        self.write("a.txt", "changed")
+        out = self.gitviz("restore", "a.txt", confirm=True, compact=True)
+        self.assertIn("edits thrown away in a.txt", out)
+        self.git(["switch", "-q", "-c", "other"])
+        self.commit("a.txt", "other side", "theirs")
+        self.git(["switch", "-q", "main"])
+        self.commit("a.txt", "this side", "ours")
+        out = self.gitviz("merge", "other", compact=True)
+        self.assertIn("✗ git merge  stopped on a conflict in a.txt", out)
+        self.assertIn("folder 1 conflict", out)
 
     def test_plain_git_when_not_a_terminal(self):
         self.write("a.txt", "a")
