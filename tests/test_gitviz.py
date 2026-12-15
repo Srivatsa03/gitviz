@@ -158,6 +158,69 @@ class GitvizTest(unittest.TestCase):
         self.assertIn("✗ git merge  stopped on a conflict in a.txt", out)
         self.assertIn("folder 1 conflict", out)
 
+    # --- preview
+
+    def preview(self, *args):
+        r = subprocess.run([GITVIZ, "preview"] + list(args), cwd=self.repo, env=ENV,
+                           stdin=subprocess.DEVNULL, capture_output=True, text=True)
+        return r.stdout
+
+    def state(self):
+        r = subprocess.run("git status --porcelain; git for-each-ref; git stash list; ls -a",
+                           shell=True, cwd=self.repo, env=ENV, capture_output=True, text=True)
+        return r.stdout
+
+    def test_preview_reset_hard_lists_what_would_go(self):
+        self.commit("a.txt", "1", "one")
+        self.commit("a.txt", "2", "two")
+        self.write("a.txt", "unsaved")
+        before = self.state()
+        out = self.preview("reset", "--hard", "HEAD~1")
+        self.assertIn("Preview  git reset --hard HEAD~1   (nothing was run)", out)
+        self.assertIn("✗ your unsaved edits in a.txt thrown away for good", out)
+        self.assertIn('1 commit would come off this branch', out)
+        self.assertIn('"two"', out)
+        self.assertEqual(before, self.state())
+        self.assertEqual(self.read("a.txt"), "unsaved")
+
+    def test_preview_push_and_force_push(self):
+        self.commit("a.txt", "1", "one")
+        self.git(["push", "-q", "-u", "origin", "main"])
+        self.commit("b.txt", "2", "two")
+        self.assertIn("would get 1 commit", self.preview("push"))
+        # rewrite history so the remote has a commit we no longer have
+        self.git(["reset", "-q", "--soft", "HEAD~1"])
+        self.git(["commit", "-q", "--amend", "-m", "one, reworded"])
+        self.assertIn("push would be refused", self.preview("push"))
+        out = self.preview("push", "--force")
+        self.assertIn("would be wiped from Online copy", out)
+        self.assertIn('"one"', out)
+
+    def test_preview_merge_predicts_conflict(self):
+        self.commit("a.txt", "base", "base")
+        self.git(["switch", "-q", "-c", "other"])
+        self.commit("a.txt", "theirs", "theirs")
+        self.git(["switch", "-q", "main"])
+        self.commit("a.txt", "ours", "ours")
+        before = self.state()
+        out = self.preview("merge", "other")
+        self.assertIn("a.txt", out)
+        self.assertIn("conflict", out)
+        self.assertEqual(before, self.state())
+
+    def test_preview_branch_delete_warns_about_lost_commits(self):
+        self.commit("a.txt", "1", "one")
+        self.git(["switch", "-q", "-c", "side"])
+        self.commit("b.txt", "2", "only on side")
+        self.git(["switch", "-q", "main"])
+        out = self.preview("branch", "-D", "side")
+        self.assertIn("1 commit only on side would be lost", out)
+        self.assertIn("git would refuse", self.preview("branch", "-d", "side"))
+
+    def test_preview_unknown_command(self):
+        self.commit("a.txt", "1", "one")
+        self.assertIn("I can't preview git log yet", self.preview("log"))
+
     def test_plain_git_when_not_a_terminal(self):
         self.write("a.txt", "a")
         out = self.gitviz("add", "a.txt", force=False)
