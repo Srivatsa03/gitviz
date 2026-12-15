@@ -585,14 +585,15 @@ def render_compact(sub, args, b, a, rc):
 
 
 def wrap(text, width, indent):
-    """Word-wrap a line that may contain colour codes."""
-    words, line, out_lines = text.split(" "), "", []
+    """Word-wrap a line that may contain colour codes. Leading spaces are kept."""
+    lead = text[: len(text) - len(text.lstrip(" "))]
+    words, line, out_lines = text[len(lead):].split(" "), lead, []
     for word in words:
         if line.strip() and vlen(line) + 1 + vlen(word) > width:
             out_lines.append(line)
             line = indent + word
         else:
-            line = (line + " " + word) if line else word
+            line = (line + " " + word) if line.strip() else line + word
     out_lines.append(line)
     return "\n".join(out_lines)
 
