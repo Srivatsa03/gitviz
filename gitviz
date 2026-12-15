@@ -3,6 +3,7 @@
 
 Use it in front of git:   gitviz commit -m "fix login"
 Or put it under git:      gitviz --install   (then plain `git ...` shows the picture)
+See it before running:    gitviz preview reset --hard HEAD~1   (or `git preview ...` once installed)
 
 No dependencies. Python 3.9+.
 """
@@ -598,6 +599,408 @@ def wrap(text, width, indent):
     return "\n".join(out_lines)
 
 
+# ---------------------------------------------------------------- preview
+
+def lines_of(args, cwd=None):
+    return [l for l in (out(args, cwd) or "").splitlines() if l.strip()]
+
+
+def commits_in(rng, cwd=None):
+    """[(short sha, subject)] for a range, newest first."""
+    return [tuple(l.split(" ", 1)) if " " in l else (l, "") for l in
+            lines_of(["log", "--abbrev=7", "--format=%h %s"] + (rng if isinstance(rng, list) else [rng]), cwd)]
+
+
+def commit_list(commits, limit=3):
+    shown = ", ".join('%s "%s"' % (sha, cut(subj, 40)) for sha, subj in commits[:limit])
+    return shown + (" and %d more" % (len(commits) - limit) if len(commits) > limit else "")
+
+
+def maybe_conflicts(ours, theirs, cwd=None):
+    """Files that would conflict if `theirs` was merged into `ours`. Uses git merge-tree when this
+    git has it (2.38+), which works it out without touching your folder. Else a rougher guess:
+    files both sides changed. Returns (files, exact)."""
+    rc, o = run(["merge-tree", "--write-tree", "--name-only", "--no-messages", ours, theirs], cwd)
+    if rc == 0:
+        return [], True
+    if rc == 1:
+        files = []
+        for line in o.splitlines()[1:]:
+            if not line.strip():
+                break
+            files.append(line)
+        return sorted(set(files)), True
+    base = out(["merge-base", ours, theirs], cwd)
+    if not base:
+        return [], False
+    a = set(lines_of(["diff", "--name-only", base, ours], cwd))
+    b = set(lines_of(["diff", "--name-only", base, theirs], cwd))
+    return sorted(a & b), False
+
+
+def predict(sub, args, s):
+    """What the command would do, per place: {0..3: [(kind, text)]}, plus notes.
+    kind is "move", "bad" or "info". Returns None when we can't tell."""
+    cwd = s["cwd"]
+    flags = [a for a in args[1:] if a.startswith("-")]
+    rest = [a for a in args[1:] if not a.startswith("-")]
+    paths = args[args.index("--") + 1:] if "--" in args else []
+    short_flags = "".join(f[1:] for f in flags if not f.startswith("--"))
+    places = {0: [], 1: [], 2: [], 3: []}
+    notes = []
+    dirty = sorted(set(s["staged"]) | set(s["unstaged"]))
+    gh = remote_name(s)
+
+    def put(i, kind, text):
+        places[i].append((kind, text))
+
+    if sub == "add":
+        o = lines_of(["add", "--dry-run"] + args[1:], cwd)
+        files = [l.split("'", 2)[1] for l in o if "'" in l]
+        if files:
+            put(1, "move", "%s would move here" % listing(files))
+        else:
+            notes.append("Nothing to add: those files have no changes git doesn't already have.")
+
+    elif sub == "rm":
+        o = lines_of(["rm", "--dry-run"] + args[1:], cwd)
+        files = [l.split("'", 2)[1] for l in o if "'" in l]
+        if not files:
+            notes.append("git would stop here: it found no tracked files matching that.")
+        elif "--cached" in flags:
+            put(1, "move", "%s marked as deleted in your next commit" % listing(files))
+            put(0, "info", "the files stay in your folder, git just stops tracking them")
+        else:
+            put(0, "bad", "%s deleted from your folder" % listing(files))
+            put(1, "move", "the deletion would be staged for your next commit")
+
+    elif sub == "commit":
+        amend = "--amend" in flags
+        files = sorted(set(s["staged"]) | (set(s["unstaged"]) if "a" in short_flags or "--all" in flags else set()))
+        if not files and not amend:
+            notes.append("git would stop here: nothing is staged, so there is nothing to commit.")
+        else:
+            if files:
+                put(1, "move", "%s would leave here and go into the commit" % listing(files))
+            if amend and s["log"]:
+                put(2, "move", 'your last commit %s "%s" would be replaced with a new one' % s["log"][0])
+                if s["upstream"] and not s["ahead"]:
+                    put(3, "bad", "already has that commit, so after this your laptop and %s would "
+                                  "disagree and a normal push would be refused" % gh)
+            else:
+                put(2, "move", "a new commit on %s" % (s["branch"] or "a detached HEAD"))
+                put(3, "info", "no change until you push")
+
+    elif sub == "push":
+        force = "--force" in flags or "f" in short_flags or any(r.startswith("+") for r in rest) \
+            or any(f.startswith("--force-with-lease") for f in flags)
+        if s["upstream"]:
+            going = commits_in("@{u}..HEAD", cwd)
+            lost = commits_in("HEAD..@{u}", cwd)
+        else:
+            going = commits_in(["HEAD", "--not", "--remotes"], cwd)
+            lost = []
+            put(3, "info", "a new branch %s would be created there" % (s["branch"] or "?"))
+        if lost and not force:
+            put(3, "bad", "push would be refused: %s has %s you don't have yet"
+                % (gh, plural(len(lost), "commit")))
+        elif going:
+            put(3, "move", "would get %s: %s" % (plural(len(going), "commit"), commit_list(going)))
+        elif not lost:
+            notes.append("Nothing to upload: %s already has everything on this branch." % gh)
+        if lost and force:
+            put(3, "bad", "these %s would be wiped from %s: %s"
+                % (plural(len(lost), "commit"), gh, commit_list(lost)))
+        notes.append("Based on the last time git talked to %s. If someone pushed since, it may differ." % gh)
+
+    elif sub == "pull":
+        if not s["upstream"]:
+            notes.append("git would stop here: this branch isn't linked to anything on %s yet." % gh)
+        else:
+            coming = commits_in("HEAD..@{u}", cwd)
+            if not coming:
+                notes.append("As of the last fetch there is nothing new. A pull may still find newer commits.")
+            else:
+                put(2, "move", "would bring in %s: %s" % (plural(len(coming), "commit"), commit_list(coming)))
+                changed = lines_of(["diff", "--name-only", "HEAD...@{u}"], cwd)
+                clash = sorted(set(changed) & set(dirty))
+                if clash:
+                    put(0, "bad", "git would refuse: your unsaved edits in %s are also changed in the pull"
+                        % listing(clash))
+                elif changed:
+                    put(0, "move", "%s would change" % listing(changed))
+                if s["ahead"]:
+                    conflicts, exact = maybe_conflicts("HEAD", "@{u}", cwd)
+                    if conflicts:
+                        put(0, "bad", ("would stop on a conflict in %s" if exact else
+                                       "both sides changed %s, so it might conflict") % listing(conflicts))
+                notes.append("Based on the last fetch. The real pull downloads first, so it may bring in more.")
+
+    elif sub == "fetch":
+        put(3, "info", "anything new there would be downloaded")
+        notes.append("Your folder, staged files and branch stay exactly as they are. "
+                     "Only git's copy of %s gets updated." % gh)
+
+    elif sub == "merge":
+        if not rest:
+            return None
+        target = rest[0]
+        if out(["rev-parse", "-q", "--verify", target + "^{commit}"], cwd) is None:
+            notes.append("git would stop here: there is no branch or commit called %s." % target)
+        else:
+            coming = commits_in("HEAD.." + target, cwd)
+            if not coming:
+                notes.append("Already up to date: %s has nothing this branch doesn't." % target)
+            else:
+                ff = is_ancestor("HEAD", target, cwd)
+                put(2, "move", "would bring in %s from %s: %s"
+                    % (plural(len(coming), "commit"), target, commit_list(coming)))
+                if ff:
+                    put(2, "info", "this branch would just move forward, no merge commit needed")
+                else:
+                    put(2, "info", "plus one merge commit joining the two")
+                changed = lines_of(["diff", "--name-only", "HEAD..." + target], cwd)
+                clash = sorted(set(changed) & set(dirty))
+                conflicts, exact = ([], True) if ff else maybe_conflicts("HEAD", target, cwd)
+                if clash:
+                    put(0, "bad", "git would refuse: your unsaved edits in %s are also changed by the merge"
+                        % listing(clash))
+                elif conflicts:
+                    put(0, "bad", ("would stop on a conflict in %s" if exact else
+                                   "both sides changed %s, so it might conflict") % listing(conflicts))
+                elif changed:
+                    put(0, "move", "%s would change" % listing(changed))
+
+    elif sub == "rebase":
+        if not rest and not s["upstream"]:
+            return None
+        onto = rest[0] if rest else "@{u}"
+        mine = commits_in(onto + "..HEAD", cwd)
+        theirs = commits_in("HEAD.." + onto, cwd)
+        if not theirs:
+            notes.append("Nothing to do: your branch already sits on top of %s." % onto)
+        else:
+            put(2, "move", "%s of yours would be redone on top of %s and get new ids"
+                % (plural(len(mine), "commit"), onto) if mine else "this branch would move forward to %s" % onto)
+            if mine and s["upstream"] and onto != "@{u}":
+                pushed = [c for c in mine if is_ancestor(c[0], "@{u}", cwd)]
+                if pushed:
+                    put(3, "bad", "already has %s of those, so a normal push would be refused afterwards"
+                        % plural(len(pushed), "commit"))
+            conflicts, exact = maybe_conflicts("HEAD", onto, cwd)
+            if conflicts:
+                put(0, "bad", "both sides changed %s, so it might stop on a conflict" % listing(conflicts))
+            if dirty:
+                put(0, "bad", "git would refuse: you have unsaved edits in %s" % listing(dirty))
+
+    elif sub == "reset":
+        modes = [f for f in flags if f in ("--soft", "--mixed", "--hard", "--keep", "--merge")]
+        mode = modes[-1] if modes else "--mixed"
+        target = rest[0] if rest and out(["rev-parse", "-q", "--verify", rest[0] + "^{commit}"], cwd) else "HEAD"
+        named = [r for r in rest if r != target] + paths
+        if named and not modes:
+            files = lines_of(["diff", "--cached", "--name-only", "--"] + named, cwd)
+            if files:
+                put(1, "move", "%s would go back to your folder, edits kept" % listing(files))
+            else:
+                notes.append("Nothing to unstage there.")
+        else:
+            dropped = commits_in(target + "..HEAD", cwd)
+            if dropped:
+                put(2, "move", "%s would come off this branch: %s"
+                    % (plural(len(dropped), "commit"), commit_list(dropped)))
+                if s["upstream"]:
+                    on_remote = [c for c in dropped if is_ancestor(c[0], "@{u}", cwd)]
+                    if on_remote:
+                        put(3, "info", "would still have %s of them" % plural(len(on_remote), "commit"))
+            if mode == "--soft" and dropped:
+                put(1, "move", "the changes from those commits would land here, nothing lost")
+            elif mode == "--mixed" and (dropped or s["staged"]):
+                put(0, "move", "the changes would sit here as unsaved edits, nothing lost")
+                if s["staged"]:
+                    put(1, "move", "would be emptied")
+            elif mode == "--hard":
+                if dirty:
+                    put(0, "bad", "your unsaved edits in %s thrown away for good" % listing(dirty))
+                if dropped:
+                    put(0, "bad", "the changes from those %s would be gone from your folder too"
+                        % plural(len(dropped), "commit"))
+                if not dirty and not dropped:
+                    notes.append("Nothing would change: no edits and no commits to drop.")
+            if not dropped and mode != "--hard" and not s["staged"]:
+                notes.append("Nothing would change.")
+
+    elif sub in ("restore", "checkout") and (sub == "restore" or paths or rest == ["."]):
+        named = (paths or rest) if sub == "checkout" else (rest + paths)
+        if not named:
+            return None
+        if sub == "restore" and ("--staged" in flags or "S" in short_flags):
+            files = lines_of(["diff", "--cached", "--name-only", "--"] + named, cwd)
+            if files:
+                put(1, "move", "%s would go back to your folder, edits kept" % listing(files))
+            else:
+                notes.append("Nothing staged there.")
+        else:
+            files = lines_of(["diff", "--name-only", "--"] + named, cwd)
+            if files:
+                put(0, "bad", "your unsaved edits in %s thrown away for good" % listing(files))
+            else:
+                notes.append("Nothing would change: those files have no unsaved edits.")
+
+    elif sub in ("switch", "checkout"):
+        new = "c" in short_flags or "b" in short_flags or "--create" in flags
+        if not rest:
+            return None
+        target = rest[-1] if new else rest[0]
+        if new:
+            put(2, "info", "a new branch %s starting from where you are now" % target)
+            notes.append("Nothing else changes. Your files and unsaved edits stay as they are.")
+        elif out(["rev-parse", "-q", "--verify", target + "^{commit}"], cwd) is None:
+            remote_has = out(["rev-parse", "-q", "--verify", "refs/remotes/origin/" + target], cwd)
+            if remote_has:
+                put(2, "info", "a new branch %s, copied from %s's version" % (target, gh))
+            else:
+                notes.append("git would stop here: there is no branch called %s." % target)
+                return places, notes
+        if not new:
+            changed = lines_of(["diff", "--name-only", "HEAD", target], cwd)
+            clash = sorted(set(changed) & set(dirty))
+            if clash:
+                put(0, "bad", "git would refuse: your unsaved edits in %s are different on %s"
+                    % (listing(clash), target))
+            else:
+                if changed:
+                    put(0, "move", "%s would change to match %s" % (plural(len(changed), "file"), target))
+                if dirty:
+                    put(0, "info", "your unsaved edits in %s come along with you" % listing(dirty))
+            notes.append("You'd be on %s afterwards." % target)
+
+    elif sub == "clean":
+        n_args = ["clean", "-n"]
+        for f in flags:
+            if f in ("-f", "--force", "-i", "--interactive"):
+                continue
+            if not f.startswith("--"):
+                f = f.replace("f", "").replace("i", "").replace("n", "")
+                if f == "-":
+                    continue
+            n_args.append(f)
+        files = [l[len("Would remove "):] for l in lines_of(n_args + rest + paths, cwd)
+                 if l.startswith("Would remove ")]
+        if files:
+            put(0, "bad", "%s deleted for good (no trash, no undo)" % listing(files))
+        else:
+            notes.append("Nothing would be deleted.")
+
+    elif sub == "stash":
+        action = rest[0] if rest else "push"
+        if action in ("push", "save"):
+            files = dirty + (sorted(s["untracked"]) if "u" in short_flags or "--include-untracked" in flags else [])
+            if files:
+                put(0, "move", "%s would be put aside, folder goes back to your last commit" % listing(files))
+            else:
+                notes.append("Nothing to put aside.")
+        elif action in ("pop", "apply"):
+            if not s["stash"]:
+                notes.append("git would stop here: the stash is empty.")
+            else:
+                ref = rest[1] if len(rest) > 1 else "stash@{0}"
+                files = lines_of(["stash", "show", "--name-only", ref], cwd)
+                put(0, "move", "%s would come back" % listing(files))
+                clash = sorted(set(files) & set(dirty))
+                if clash:
+                    put(0, "bad", "you've edited %s since, so it might conflict" % listing(clash))
+        elif action in ("drop", "clear"):
+            n = 1 if action == "drop" else s["stash"]
+            if n:
+                put(0, "bad", "%s of saved work deleted for good" % plural(n, "stash entry").replace("entrys", "entries"))
+            else:
+                notes.append("The stash is already empty.")
+        else:
+            return None
+
+    elif sub == "branch":
+        deleting = "d" in short_flags.lower() or "--delete" in flags
+        if deleting and rest:
+            name = rest[0]
+            only_here = commits_in([name, "--not", "--exclude=" + name, "--branches", "--remotes"], cwd)
+            if only_here and "D" not in short_flags and "--force" not in flags:
+                notes.append("git would refuse: %s has %s that aren't merged anywhere else."
+                             % (name, plural(len(only_here), "commit")))
+            elif only_here:
+                put(2, "bad", "%s only on %s would be lost: %s"
+                    % (plural(len(only_here), "commit"), name, commit_list(only_here)))
+            else:
+                put(2, "info", "the label %s goes away, every commit on it is safe somewhere else" % name)
+        elif rest:
+            put(2, "info", "a new branch %s starting here; you'd stay on %s" % (rest[0], s["branch"] or "HEAD"))
+        else:
+            return None
+
+    elif sub in ("revert", "cherry-pick"):
+        if not rest:
+            return None
+        c = commits_in(["-1", rest[0]], cwd)
+        if not c:
+            notes.append("git would stop here: there is no commit called %s." % rest[0])
+        elif sub == "revert":
+            put(2, "move", 'a new commit that undoes %s "%s"' % c[0])
+            notes.append("The old commit stays in history. Nothing is deleted.")
+        else:
+            put(2, "move", 'a copy of %s "%s" added to this branch' % c[0])
+        if c:
+            conflicts, exact = maybe_conflicts("HEAD", rest[0], cwd) if sub == "cherry-pick" else ([], True)
+            if conflicts:
+                put(0, "bad", "both sides changed %s, so it might conflict" % listing(conflicts))
+    else:
+        return None
+    return places, notes
+
+
+def preview(args):
+    """`git preview <command>`: what it would do, without running it."""
+    if not args:
+        print("Usage: git preview <git command>   e.g.  git preview reset --hard HEAD~1")
+        return 2
+    s = snapshot()
+    sub = subcommand(args)
+    cmd = "git " + " ".join(args)
+    if s is None:
+        print("Not inside a git repository, so there's nothing to preview.")
+        return 1
+    got = predict(sub, args, s)
+    width = max(50, min(shutil.get_terminal_size((100, 24)).columns, 100))
+    p = ["", " " + yellow(bold("Preview")) + "  " + bold(cmd) + dim("   (nothing was run)")]
+    now = cyan(bold(s["branch"])) if s["branch"] else yellow(bold("detached HEAD at " + short(s["head"])))
+    p.append(" Working branch: " + now)
+    p.append(" " + dim("─" * (width - 2)))
+    if got is None:
+        p.append(" I can't preview %s yet." % bold("git " + (sub or args[0])))
+        p.append(" " + dim("─" * (width - 2)))
+        print("\n".join(p) + "\n")
+        return 0
+    places, notes = got
+    titles = ["Your folder", "Staged", "Commits on your laptop", remote_name(s)]
+    for i, title in enumerate(titles):
+        items = places[i]
+        kinds = [k for k, _ in items]
+        dot = red("●") if "bad" in kinds else green("●") if "move" in kinds else "●" if items else dim("○")
+        p.append("  " + dot + "  " + bold(title))
+        if not items:
+            p.append("  " + dim("│") + "    " + dim("no change"))
+        for kind, text in items:
+            mark = red("✗ ") if kind == "bad" else (green("→ ") if kind == "move" else "  ")
+            body = red(text) if kind == "bad" else text
+            p.append(wrap("  " + dim("│") + "    " + mark + body, width, "  " + dim("│") + "      "))
+        if i < 3:
+            p.append("  " + dim("│"))
+    p.append(" " + dim("─" * (width - 2)))
+    for n in notes:
+        p.append(wrap(" • " + n, width, "   "))
+    print("\n".join(p) + "\n")
+    return 0
+
+
 # ---------------------------------------------------------------- install
 
 def rc_file():
@@ -683,6 +1086,8 @@ def main():
         return install()
     if args == ["--uninstall"]:
         return uninstall()
+    if args[:1] == ["preview"] and not os.environ.get("GITVIZ_ACTIVE"):
+        sys.exit(preview(args[1:]))
     if args in (["--help"], ["-h"]) and not os.environ.get("GITVIZ_ACTIVE"):
         print(__doc__.strip())
         print("\nOff for one command: GITVIZ_OFF=1 git ...   Skip the safety prompt: GITVIZ_NO_CONFIRM=1")
