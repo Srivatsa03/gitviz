@@ -39,6 +39,42 @@ Want to see it before using it on a real project? `./demo.sh` makes a throwaway 
 folder and walks through add, commit, push, a branch and a merge conflict. Press Enter to go
 to the next step. The temp folder gets deleted at the end.
 
+## Preview before you run something
+
+Not sure what a command is going to do? Put `preview` in front of it. Nothing gets run, it just
+tells you what would happen:
+
+```
+$ git preview reset --hard HEAD~2
+
+ Preview  git reset --hard HEAD~2   (nothing was run)
+ Working branch: main
+ ──────────────────────────────────────────────────────────────
+  ●  Your folder
+  │    ✗ your unsaved edits in app.py thrown away for good
+  │    ✗ the changes from those 2 commits would be gone from your folder too
+  │
+  ○  Staged
+  │    no change
+  │
+  ●  Commits on your laptop
+  │    → 2 commits would come off this branch: 620762b "fix header", 1d7c6dc "add footer"
+  │
+  ●  GitHub
+  │      would still have 2 of them
+ ──────────────────────────────────────────────────────────────
+```
+
+It works for `add`, `rm`, `commit`, `push`, `pull`, `fetch`, `merge`, `rebase`, `reset`, `restore`,
+`checkout`, `switch`, `clean`, `stash`, `branch`, `revert` and `cherry-pick`. For merges it
+checks which files would conflict. It also tells you when git would just refuse, like switching
+branches with unsaved edits that would get in the way.
+
+`git preview` works once you've run `--install`. Before that, use `./gitviz preview ...`.
+
+For `push` and `pull` it goes by what git last heard from GitHub, so if someone pushed in the
+last few minutes the real thing can differ. It never contacts the server itself.
+
 ## Compact mode
 
 Once you know the basics, the full picture after every command can feel like a lot. Set
@@ -95,6 +131,17 @@ A few environment variables if you need them:
 | `NO_COLOR=1` | no colours |
 | `GITVIZ_GIT=/path/to/git` | use a specific git binary |
 
+## Isn't this what GitLens does?
+
+Not really. GitLens is a VS Code extension for people who already know git. It's great for
+digging through history: who changed this line, what the file looked like last month, a graph
+of every branch. lazygit and tig do similar things in the terminal.
+
+gitviz answers a smaller question for people still learning: "I just typed a command, where is my
+work now?" It sits under plain `git` in whatever terminal you already use, shows up right after
+the command, and warns you before you lose something. If you're comfortable with git and live in
+VS Code, you probably want GitLens instead.
+
 ## Running the tests
 
 The tests make real throwaway repos and check what gitviz prints.
@@ -110,8 +157,6 @@ needs [agg](https://github.com/asciinema/agg) to turn the recording into a GIF.
 
 Stuff I'm planning to add, roughly in this order:
 
-- **Preview.** `gitviz preview reset --hard HEAD~2` would show what a command is going to change
-  before you run it, without touching anything.
 - **Easier install.** `pipx install gitviz` and a Homebrew formula, so you don't have to clone
   the repo.
 - **Faster on big repos.** It runs a handful of extra git commands before and after yours. That's
